@@ -1,0 +1,673 @@
+//+------------------------------------------------------------------+
+//| InstantHedgeGridEA.mq5 |
+//| v5.17 — Staged trailing (safety → BE → trail) |
+//| Fixed fallback basket-close bug |
+//| Optional opposite-side pending deletion |
+//| Copyright 2026, MetaQuotes Software Ltd |
+//+------------------------------------------------------------------+
+#property copyright "Copyright 2026"
+#property link "https://www.mql5.com"
+#property version "5.17"
+
+#include <Trade\Trade.mqh>
+#include <Trade\PositionInfo.mqh>
+#include <Trade\OrderInfo.mqh>
+
+//+------------------------------------------------------------------+
+//| Inputs |
+//+------------------------------------------------------------------+
+input group "=== Hedge Grid (BuyStop / SellStop) ==="
+input double InpLotSize = 0.01;
+input int InpMaxOrders = 10;
+input int InpGridDistance = 10;
+input int InpInitialDistance = 10;
+input double InpFirstCyclePrice = 0.0;
+
+input group "=== Trailing & Risk ==="
+input int InpTrailingStop = 50; // was 10 (must exceed spread!)
+input int InpFirstOrderSLPts = 10; // deprecated — kept for .set compat
+input int InpTrailTolerancePts = 5; // was 0 (reduces modify churn)
+input double InpMaxDrawdownUSD = 5.0;
+input int InpResetDelaySec = 3;
+input ulong InpMagicNumber = 123456;
+
+input group "=== v5.17 Staged Trailing ==="
+input int InpMaxInitialRiskPts = 100; // safety SL distance from entry
+input int InpBreakEvenTriggerPts = 20; // profit needed before touching SL
+input int InpBreakEvenBufferPts = 2; // BE lock = entry +/- this
+input int InpTrailStartPts = 30; // profit at which real trailing starts
+
+input group "=== v5.17 Behaviour ==="
+input bool InpPureTrail = true; // deprecated — always staged in v5.17
+input bool InpCloseAllOnAnyExit = false; // was true (kills hedge edge)
+input bool InpDeleteOppositeOnFill = false; // true = directional after first fill
+input int InpMaxInitAttempts = 5;
+
+input group "=== Performance ==="
+input int InpMaxCachedPos = 128;
+
+//+------------------------------------------------------------------+
+enum ENUM_CYCLE_STATE
+{
+   STATE_INIT_CYCLE,
+   STATE_BASKET_ACTIVE,
+   STATE_COOLDOWN,
+   STATE_HALTED
+};
+
+//+------------------------------------------------------------------+
+struct PosRec
+{
+   ulong ticket;
+   ENUM_POSITION_TYPE type;
+   double openPrice;
+   double sl;
+   double tp;
+};
+
+//+------------------------------------------------------------------+
+//| Globals |
+//+------------------------------------------------------------------+
+CTrade trade;
+CPositionInfo posInfo;
+COrderInfo orderInfo;
+
+ENUM_CYCLE_STATE currentState = STATE_INIT_CYCLE;
+
+double pointVal = 0.0;
+double tickSize = 0.0;
+int stopsLevelPts = 0;
+int freezeLevelPts = 0;
+int brokerMinPts = 0;
+double brokerMinDist = 0.0;
+
+double cycleStartBalance = 0.0;
+ulong cooldownStartMs = 0;
+bool cooldownArmed = false;
+int cycleCounter = 0;
+bool hadActiveBuys = false;
+bool hadActiveSells = false;
+int lastBuyCount = 0;
+int lastSellCount = 0;
+bool inTradeTransaction = false;
+
+bool pendingCloseAll = false;
+bool inCloseAll = false;
+int consecutiveInitFails = 0;
+
+PosRec g_buys[];
+PosRec g_sells[];
+int g_buyCount = 0;
+int g_sellCount = 0;
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(InpMaxOrders <= 0) { Print("Invalid InpMaxOrders"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpLotSize <= 0.0) { Print("Invalid InpLotSize"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpGridDistance <= 0) { Print("Invalid InpGridDistance"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpTrailingStop <= 0) { Print("Invalid InpTrailingStop"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpFirstOrderSLPts <= 0) { Print("Invalid InpFirstOrderSLPts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpMaxDrawdownUSD <= 0.0) { Print("Invalid InpMaxDrawdownUSD"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpResetDelaySec < 0) { Print("Invalid InpResetDelaySec"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpTrailTolerancePts < 0) { Print("Invalid InpTrailTolerancePts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpMaxCachedPos <= 0) { Print("Invalid InpMaxCachedPos"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpMaxInitAttempts <= 0) { Print("Invalid InpMaxInitAttempts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpMaxInitialRiskPts <= 0) { Print("Invalid InpMaxInitialRiskPts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpBreakEvenTriggerPts < 0) { Print("Invalid InpBreakEvenTriggerPts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpBreakEvenBufferPts < 0) { Print("Invalid InpBreakEvenBufferPts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpTrailStartPts < 0) { Print("Invalid InpTrailStartPts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpTrailStartPts < InpBreakEvenTriggerPts)
+                                      { Print("InpTrailStartPts must be >= InpBreakEvenTriggerPts"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpMaxCachedPos < InpMaxOrders) { Print("InpMaxCachedPos must be >= InpMaxOrders"); return INIT_PARAMETERS_INCORRECT; }
+
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetTypeFillingBySymbol(_Symbol);
+   trade.SetDeviationInPoints(20);
+
+   pointVal = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0) tickSize = pointVal;
+   stopsLevelPts = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   freezeLevelPts = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL);
+   brokerMinPts = MathMax(stopsLevelPts, freezeLevelPts) + 1;
+   brokerMinDist = brokerMinPts * pointVal;
+
+   ArrayResize(g_buys, InpMaxCachedPos);
+   ArrayResize(g_sells, InpMaxCachedPos);
+
+   currentState = STATE_INIT_CYCLE;
+   cycleCounter = 0;
+   hadActiveBuys = false;
+   hadActiveSells = false;
+   lastBuyCount = 0;
+   lastSellCount = 0;
+   cycleStartBalance = 0.0;
+   cooldownStartMs = 0;
+   cooldownArmed = false;
+   pendingCloseAll = false;
+   inCloseAll = false;
+   consecutiveInitFails = 0;
+
+   EventSetTimer(1);
+
+   Print("InstantHedgeGridEA v5.17 | Staged trail [Risk=", InpMaxInitialRiskPts,
+         " BE@", InpBreakEvenTriggerPts, " Trail@", InpTrailStartPts,
+         "/", InpTrailingStop, "] | CloseOnExit=", InpCloseAllOnAnyExit,
+         " | DeleteOpp=", InpDeleteOppositeOnFill,
+         " | BrokerMin=", brokerMinPts, " pts");
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   Comment("");
+}
+
+//+------------------------------------------------------------------+
+void RefreshPositions()
+{
+   g_buyCount = 0;
+   g_sellCount = 0;
+
+   int total = PositionsTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol) continue;
+      if(posInfo.Magic() != InpMagicNumber) continue;
+
+      ENUM_POSITION_TYPE t = posInfo.PositionType();
+      if(t == POSITION_TYPE_BUY && g_buyCount < InpMaxCachedPos)
+      {
+         g_buys[g_buyCount].ticket = posInfo.Ticket();
+         g_buys[g_buyCount].type = t;
+         g_buys[g_buyCount].openPrice = posInfo.PriceOpen();
+         g_buys[g_buyCount].sl = posInfo.StopLoss();
+         g_buys[g_buyCount].tp = posInfo.TakeProfit();
+         g_buyCount++;
+      }
+      else if(t == POSITION_TYPE_SELL && g_sellCount < InpMaxCachedPos)
+      {
+         g_sells[g_sellCount].ticket = posInfo.Ticket();
+         g_sells[g_sellCount].type = t;
+         g_sells[g_sellCount].openPrice = posInfo.PriceOpen();
+         g_sells[g_sellCount].sl = posInfo.StopLoss();
+         g_sells[g_sellCount].tp = posInfo.TakeProfit();
+         g_sellCount++;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+double SnapToTick (double p) { return MathRound(p / tickSize) * tickSize; }
+double SnapDownTick(double p) { return MathFloor(p / tickSize) * tickSize; }
+double SnapUpTick (double p) { return MathCeil (p / tickSize) * tickSize; }
+
+//+------------------------------------------------------------------+
+void OnTimer()
+{
+   RefreshPositions();
+
+   if(currentState == STATE_HALTED)
+   {
+      if(CountAllPendingOrders() > 0 || g_buyCount > 0 || g_sellCount > 0)
+         CloseAndDeleteAll();
+   }
+   else if(currentState == STATE_COOLDOWN)
+   {
+      CheckCooldownAndReset();
+   }
+   else if(currentState == STATE_BASKET_ACTIVE)
+   {
+      ManageCollectiveTrailingStop();
+   }
+
+   UpdateChartComment();
+}
+
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   if(pendingCloseAll)
+   {
+      pendingCloseAll = false;
+      if(currentState == STATE_BASKET_ACTIVE)
+      {
+         Print("Position exit detected — closing entire basket (Cycle #", cycleCounter, ")");
+         CloseAndDeleteAll();
+         currentState = STATE_COOLDOWN;
+         cooldownArmed = false;
+         cooldownStartMs = 0;
+      }
+      RefreshPositions();
+      return;
+   }
+
+   RefreshPositions();
+
+   if(currentState == STATE_HALTED)
+   {
+      if(CountAllPendingOrders() > 0 || g_buyCount > 0 || g_sellCount > 0)
+         CloseAndDeleteAll();
+      return;
+   }
+
+   if(currentState == STATE_BASKET_ACTIVE)
+   {
+      if(CheckEquityDrawdown())
+      {
+         HaltTradingEmergency();
+         return;
+      }
+   }
+
+   switch(currentState)
+   {
+      case STATE_INIT_CYCLE: StartNewCycle(); break;
+      case STATE_BASKET_ACTIVE: ManageActiveBasket(); break;
+      case STATE_COOLDOWN: CheckCooldownAndReset(); break;
+      case STATE_HALTED: break;
+   }
+}
+
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
+   if(trans.symbol != _Symbol) return;
+
+   ulong dealTicket = trans.deal;
+   if(dealTicket == 0) return;
+   if(!HistoryDealSelect(dealTicket)) return;
+   if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) != (long)InpMagicNumber) return;
+
+   long entry = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+
+   // ---- New position filled ----
+   if(entry == DEAL_ENTRY_IN)
+   {
+      if(inTradeTransaction) return;
+      inTradeTransaction = true;
+
+      // Optional: kill opposite-side pendings on first fill
+      if(InpDeleteOppositeOnFill)
+      {
+         long dealType = HistoryDealGetInteger(dealTicket, DEAL_TYPE);
+         ENUM_ORDER_TYPE killType = (dealType == DEAL_TYPE_BUY)
+                                     ? ORDER_TYPE_SELL_STOP
+                                     : ORDER_TYPE_BUY_STOP;
+
+         for(int i = OrdersTotal() - 1; i >= 0; i--)
+         {
+            if(!orderInfo.SelectByIndex(i)) continue;
+            if(orderInfo.Symbol() != _Symbol) continue;
+            if(orderInfo.Magic() != InpMagicNumber) continue;
+            if(orderInfo.OrderType() == killType)
+               trade.OrderDelete(orderInfo.Ticket());
+         }
+      }
+
+      RefreshPositions();
+      if(currentState == STATE_BASKET_ACTIVE)
+         ManageCollectiveTrailingStop();
+
+      inTradeTransaction = false;
+      return;
+   }
+
+   // ---- Any position exit ----
+   if(entry == DEAL_ENTRY_OUT && InpCloseAllOnAnyExit)
+   {
+      if(!inCloseAll && currentState == STATE_BASKET_ACTIVE)
+      {
+         ENUM_DEAL_REASON reason = (ENUM_DEAL_REASON)HistoryDealGetInteger(dealTicket, DEAL_REASON);
+         Print("Exit reason=", (int)reason, " — flagging close-all");
+         pendingCloseAll = true;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+void StartNewCycle()
+{
+   static ulong lastWarnMs = 0;
+
+   if(!CloseAndDeleteAll())
+   {
+      ulong now = GetTickCount64();
+      if(now - lastWarnMs > 5000)
+      {
+         Print("Waiting for previous orders/positions to clear...");
+         lastWarnMs = now;
+      }
+      return;
+   }
+
+   cycleCounter++;
+   cycleStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   hadActiveBuys = false;
+   hadActiveSells = false;
+   lastBuyCount = 0;
+   lastSellCount = 0;
+   cooldownArmed = false;
+   cooldownStartMs = 0;
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(ask <= 0 || bid <= 0) return;
+
+   double refPrice = ((cycleCounter == 1) && (InpFirstCyclePrice > 0.0))
+                     ? InpFirstCyclePrice
+                     : ((ask + bid) * 0.5);
+   refPrice = SnapToTick(refPrice);
+
+   double step = InpGridDistance * pointVal;
+   int placedBuys = 0, placedSells = 0;
+   string tag = "C" + IntegerToString(cycleCounter) + "_";
+
+   for(int i = 1; i <= InpMaxOrders; i++)
+   {
+      double target = SnapToTick(refPrice + i * step);
+      if(target < ask + brokerMinDist) continue;
+      if(trade.BuyStop(InpLotSize, target, _Symbol, 0.0, 0.0, ORDER_TIME_GTC, 0,
+                       tag + "B" + IntegerToString(i)))
+         placedBuys++;
+   }
+
+   for(int i = 1; i <= InpMaxOrders; i++)
+   {
+      double target = SnapToTick(refPrice - i * step);
+      if(target > bid - brokerMinDist) continue;
+      if(trade.SellStop(InpLotSize, target, _Symbol, 0.0, 0.0, ORDER_TIME_GTC, 0,
+                        tag + "S" + IntegerToString(i)))
+         placedSells++;
+   }
+
+   if(placedBuys == 0 || placedSells == 0)
+   {
+      consecutiveInitFails++;
+      Print("One-sided placement detected (buys=", placedBuys, " sells=", placedSells,
+            ") — closing placed orders. Attempt ", consecutiveInitFails, "/", InpMaxInitAttempts);
+
+      CloseAndDeleteAll();
+
+      if(consecutiveInitFails >= InpMaxInitAttempts)
+      {
+         Print("Max init attempts reached — HALTING");
+         currentState = STATE_HALTED;
+      }
+      else
+      {
+         currentState = STATE_COOLDOWN;
+         cooldownArmed = false;
+         cooldownStartMs = 0;
+      }
+      return;
+   }
+
+   consecutiveInitFails = 0;
+   currentState = STATE_BASKET_ACTIVE;
+   Print("Cycle #", cycleCounter, " started | Buys: ", placedBuys, " Sells: ", placedSells);
+}
+
+//+------------------------------------------------------------------+
+void ManageActiveBasket()
+{
+   if(g_buyCount == 0 && g_sellCount == 0 && CountAllPendingOrders() == 0)
+   {
+      currentState = STATE_INIT_CYCLE;
+      return;
+   }
+
+   if(g_buyCount > 0) hadActiveBuys = true;
+   if(g_sellCount > 0) hadActiveSells = true;
+
+   // Fallback detection — ONLY act if the input says to close the basket
+   bool buyHit = (hadActiveBuys && lastBuyCount > 0 && g_buyCount < lastBuyCount);
+   bool sellHit = (hadActiveSells && lastSellCount > 0 && g_sellCount < lastSellCount);
+
+   if(InpCloseAllOnAnyExit && (buyHit || sellHit))
+   {
+      Print("Position count drop detected — closing basket (fallback)");
+      CloseAndDeleteAll();
+      cooldownArmed = false;
+      cooldownStartMs = 0;
+      currentState = STATE_COOLDOWN;
+      return;
+   }
+
+   lastBuyCount = g_buyCount;
+   lastSellCount = g_sellCount;
+   ManageCollectiveTrailingStop();
+}
+
+//+------------------------------------------------------------------+
+void CheckCooldownAndReset()
+{
+   int pendings = CountAllPendingOrders();
+   bool clean = (pendings == 0 && g_buyCount == 0 && g_sellCount == 0);
+
+   if(!clean)
+   {
+      CloseAndDeleteAll();
+      cooldownArmed = false;
+      cooldownStartMs = 0;
+      return;
+   }
+
+   if(!cooldownArmed)
+   {
+      cooldownStartMs = GetTickCount64();
+      cooldownArmed = true;
+      return;
+   }
+
+   if(GetTickCount64() - cooldownStartMs >= (ulong)InpResetDelaySec * 1000UL)
+   {
+      cooldownArmed = false;
+      currentState = STATE_INIT_CYCLE;
+      StartNewCycle();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| v5.17 STAGED TRAILING |
+//| Stage 0 (SL==0) → safety SL at entry ∓ InpMaxInitialRiskPts |
+//| Stage 1 (profit < BE) → do nothing, let trade breathe |
+//| Stage 2 (BE ≤ profit < trail-start) → SL = entry ∓ buffer |
+//| Stage 3 (profit ≥ trail-start) → SL = bid/ask ∓ trail |
+//| Monotonic: SL only ever tightens (tolerance-guarded) |
+//+------------------------------------------------------------------+
+void ManageCollectiveTrailingStop()
+{
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid <= 0 || ask <= 0) return;
+
+   int trailPts = MathMax(InpTrailingStop, brokerMinPts);
+   double trailDist = trailPts * pointVal;
+   double tolerance = InpTrailTolerancePts * pointVal;
+
+   // =========================================================
+   // ---- BUYS ----
+   // =========================================================
+   for(int i = 0; i < g_buyCount; i++)
+   {
+      double entry = g_buys[i].openPrice;
+      double currentSL = g_buys[i].sl;
+      double profitPts = (bid - entry) / pointVal;
+
+      // ---- Stage 0: safety SL on first tick after fill ----
+      if(currentSL == 0.0)
+      {
+         double initialSL = SnapDownTick(entry - InpMaxInitialRiskPts * pointVal);
+         if(bid - initialSL < brokerMinDist)
+            initialSL = SnapDownTick(bid - brokerMinDist);
+
+         if(trade.PositionModify(g_buys[i].ticket, initialSL, g_buys[i].tp))
+            g_buys[i].sl = initialSL;
+         else
+            Print("Buy safety-SL failed #", g_buys[i].ticket, ": ",
+                  trade.ResultRetcodeDescription());
+         continue;
+      }
+
+      // ---- Stage 1: nothing to do yet ----
+      if(profitPts < InpBreakEvenTriggerPts) continue;
+
+      // ---- Stage 2 or 3 ----
+      double proposedSL;
+      if(profitPts >= InpTrailStartPts)
+         proposedSL = SnapToTick(bid - trailDist); // trail
+      else
+         proposedSL = SnapToTick(entry + InpBreakEvenBufferPts * pointVal); // BE
+
+      // Monotonic: skip if not a real improvement
+      if(proposedSL <= currentSL + tolerance) continue;
+
+      // Broker min-distance clamp (round DOWN so clamp can't re-violate)
+      if(bid - proposedSL < brokerMinDist)
+         proposedSL = SnapDownTick(bid - brokerMinDist);
+      if(proposedSL >= bid) continue;
+
+      if(trade.PositionModify(g_buys[i].ticket, proposedSL, g_buys[i].tp))
+         g_buys[i].sl = proposedSL;
+      else
+         Print("Buy modify failed #", g_buys[i].ticket, ": ",
+               trade.ResultRetcodeDescription());
+   }
+
+   // =========================================================
+   // ---- SELLS ----
+   // =========================================================
+   for(int i = 0; i < g_sellCount; i++)
+   {
+      double entry = g_sells[i].openPrice;
+      double currentSL = g_sells[i].sl;
+      double profitPts = (entry - ask) / pointVal;
+
+      // ---- Stage 0: safety SL ----
+      if(currentSL == 0.0)
+      {
+         double initialSL = SnapUpTick(entry + InpMaxInitialRiskPts * pointVal);
+         if(initialSL - ask < brokerMinDist)
+            initialSL = SnapUpTick(ask + brokerMinDist);
+
+         if(trade.PositionModify(g_sells[i].ticket, initialSL, g_sells[i].tp))
+            g_sells[i].sl = initialSL;
+         else
+            Print("Sell safety-SL failed #", g_sells[i].ticket, ": ",
+                  trade.ResultRetcodeDescription());
+         continue;
+      }
+
+      if(profitPts < InpBreakEvenTriggerPts) continue;
+
+      double proposedSL;
+      if(profitPts >= InpTrailStartPts)
+         proposedSL = SnapToTick(ask + trailDist);
+      else
+         proposedSL = SnapToTick(entry - InpBreakEvenBufferPts * pointVal);
+
+      if(proposedSL >= currentSL - tolerance) continue;
+
+      if(proposedSL - ask < brokerMinDist)
+         proposedSL = SnapUpTick(ask + brokerMinDist);
+      if(proposedSL <= ask) continue;
+
+      if(trade.PositionModify(g_sells[i].ticket, proposedSL, g_sells[i].tp))
+         g_sells[i].sl = proposedSL;
+      else
+         Print("Sell modify failed #", g_sells[i].ticket, ": ",
+               trade.ResultRetcodeDescription());
+   }
+}
+
+//+------------------------------------------------------------------+
+bool CheckEquityDrawdown()
+{
+   return ((cycleStartBalance - AccountInfoDouble(ACCOUNT_EQUITY)) >= InpMaxDrawdownUSD);
+}
+
+//+------------------------------------------------------------------+
+void HaltTradingEmergency()
+{
+   currentState = STATE_HALTED;
+   CloseAndDeleteAll();
+}
+
+//+------------------------------------------------------------------+
+bool CloseAndDeleteAll()
+{
+   inCloseAll = true;
+   bool allCleared = true;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol) continue;
+      if(posInfo.Magic() != InpMagicNumber) continue;
+      if(!trade.PositionClose(posInfo.Ticket())) allCleared = false;
+   }
+
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(!orderInfo.SelectByIndex(i)) continue;
+      if(orderInfo.Symbol() != _Symbol) continue;
+      if(orderInfo.Magic() != InpMagicNumber) continue;
+      if(!trade.OrderDelete(orderInfo.Ticket())) allCleared = false;
+   }
+
+   inCloseAll = false;
+   return allCleared;
+}
+
+//+------------------------------------------------------------------+
+int CountAllPendingOrders()
+{
+   int n = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(!orderInfo.SelectByIndex(i)) continue;
+      if(orderInfo.Symbol() != _Symbol) continue;
+      if(orderInfo.Magic() != InpMagicNumber) continue;
+      n++;
+   }
+   return n;
+}
+
+//+------------------------------------------------------------------+
+void UpdateChartComment()
+{
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   double dd = cycleStartBalance - eq;
+
+   string stateStr = "";
+   switch(currentState)
+   {
+      case STATE_INIT_CYCLE: stateStr = "INITIALIZING"; break;
+      case STATE_BASKET_ACTIVE: stateStr = "ACTIVE"; break;
+      case STATE_COOLDOWN: stateStr = "COOLDOWN"; break;
+      case STATE_HALTED: stateStr = "HALTED"; break;
+   }
+
+   Comment("=== InstantHedgeGrid v5.17 ===\n"
+           "Cycle #: " + IntegerToString(cycleCounter) + " | " + stateStr + "\n"
+           "Equity: $" + DoubleToString(eq, 2) + " | DD: $" + DoubleToString(dd, 2) + "\n"
+           "Buys: " + IntegerToString(g_buyCount)
+           + " | Sells: " + IntegerToString(g_sellCount)
+           + " | Pendings: " + IntegerToString(CountAllPendingOrders()) + "\n"
+           "Staged: Risk " + IntegerToString(InpMaxInitialRiskPts)
+           + " → BE@" + IntegerToString(InpBreakEvenTriggerPts)
+           + " → Trail@" + IntegerToString(InpTrailStartPts)
+           + "/" + IntegerToString(InpTrailingStop) + "pts\n"
+           "CloseOnExit=" + (InpCloseAllOnAnyExit ? "TRUE" : "FALSE")
+           + " | DelOpp=" + (InpDeleteOppositeOnFill ? "TRUE" : "FALSE")
+           + " | InitFails: " + IntegerToString(consecutiveInitFails));
+}
+//+------------------------------------------------------------------+
